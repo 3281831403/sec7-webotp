@@ -62,16 +62,18 @@ def parse_message(raw):
     codes = []
     for token in raw.split():
         if token.startswith("@"):
-            host = token[1:].strip(".")
+            host = token[1:].lower().rstrip(".")
         elif token.startswith("#"):
             codes.append(token[1:])
-    if not host:
-        host = "unknown.example"
-    if not codes:
+    if not host or not codes:
+        raise ValueError("invalid message")
+    if not _valid_host(host):
         raise ValueError("invalid message")
     warnings = []
-    code = codes[-1]
-    if not (code.isascii() and code.isdigit()) or not 3 <= len(code) <= 9:
+    if len(codes) > 1:
+        warnings.append("multiple-codes")
+    code = codes[0]
+    if not (code.isascii() and code.isdigit()) or not MIN_CODE <= len(code) <= MAX_CODE:
         raise ValueError("invalid message")
     return {"origin": host, "code": code, "warnings": sorted(set(warnings))}
 
@@ -110,7 +112,7 @@ def parse_request(raw):
     ttl = CHALLENGE_TTL
     if "ttl" in seen:
         text = seen["ttl"]
-        if text.isascii() and text.isdigit():
+        if text.isascii() and text.isdigit() and 1 <= int(text) <= MAX_TTL:
             ttl = int(text)
         else:
             warnings.append("ttl-invalid")
@@ -140,6 +142,10 @@ def bind(state, message, request, now):
         raise ValueError("invalid time")
     parsed_message = parse_message(message) if isinstance(message, str) else dict(message)
     parsed_request = parse_request(request) if isinstance(request, str) else dict(request)
+    if parsed_message["origin"] != parsed_request["origin"]:
+        return {"state": _copy(state), "codes": ["origin-mismatch"], "token": ""}
+    if len(parsed_message["code"]) != parsed_request["length"]:
+        return {"state": _copy(state), "codes": ["length-mismatch"], "token": ""}
     waiting = [
         row
         for row in state["challenges"].values()
@@ -176,9 +182,11 @@ def verify(state, token_id, code, now):
     challenge = state["challenges"].get(token_id)
     if challenge is None:
         return {"state": _copy(state), "codes": ["unknown-challenge"]}
+    if challenge["status"] == "verified":
+        return {"state": _copy(state), "codes": ["already-verified"]}
     if challenge["status"] == "locked":
         return {"state": _copy(state), "codes": ["too-many-attempts"]}
-    if challenge["status"] == "expired" or challenge["expires_at"] <= now:
+    if challenge["status"] == "expired" or challenge["expires_at"] < now:
         new = _copy(state)
         new["challenges"][token_id]["status"] = "expired"
         return {"state": new, "codes": ["challenge-expired"]}
@@ -189,7 +197,7 @@ def verify(state, token_id, code, now):
     new = _copy(state)
     entry = new["challenges"][token_id]
     entry["attempts"] += 1
-    if entry["attempts"] > MAX_ATTEMPTS:
+    if entry["attempts"] >= MAX_ATTEMPTS:
         entry["status"] = "locked"
         return {"state": new, "codes": ["invalid-code", "too-many-attempts"]}
     return {"state": new, "codes": ["invalid-code"]}
